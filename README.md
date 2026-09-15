@@ -346,7 +346,7 @@ If your school uses a regular username/password (not Microsoft/Google/SSO), you 
 | `moodle_list_courses` | All your enrolled courses | — |
 | `moodle_get_course` | Sections and all activities in a course | `courseId` |
 | `moodle_list_resources` | Files and links grouped by section — returns opaque `fileId`s | `courseId` |
-| `moodle_download_file` | Read a file by its `fileId` — returns text for text/JSON/XML, base64 for PDFs/DOCX/images | `fileId` |
+| `moodle_download_file` | Read a file by its `fileId` — extracts text from text/JSON/XML/DOCX/PPTX/PDF, returns images inline. Paginated (~6000 chars/call) for long files | `fileId`, `offset?` |
 | `moodle_list_assignments` | Assignments with due dates, grouped by section | `courseId` |
 | `moodle_get_assignment` | Submission status and grade feedback | `assignmentId` |
 | `moodle_get_grades` | Full grade report with categories and feedback | `courseId` |
@@ -481,9 +481,13 @@ Tool responses never contain raw or authenticated Moodle file URLs. Instead, `mo
 2. Re-checks with Moodle that the file is still visible to you (catches unenrolment, hidden modules, removed files).
 3. Refuses anything that isn't a `pluginfile.php` URL on your Moodle host (no SSRF relay).
 4. Fetches the file server-side with the token attached to the outbound request only — the token never appears in anything returned to the MCP client.
-5. Returns text for text/JSON/XML MIMEs, or the bytes as an MCP embedded resource (base64) for PDFs/DOCX/images.
+5. Returns text for text/JSON/XML MIMEs, extracts real text from DOCX/PPTX/PDF, or sends images as an inline `image` content block.
 
 This fixes the "domain not in the list of allowed fetch" error seen with Claude.ai's beta connectors when a chat tried to open a Moodle-hosted PDF: Claude no longer has to fetch anything cross-origin, because the content arrives inside the MCP response.
+
+Text responses are capped at ~6000 characters per call (Claude's remote-connector relay has a hard message-size ceiling around 14KB, and a larger single response fails to parse entirely). When a file's extracted text is longer than that, the response tells you how many characters remain and what `offset` to pass on the next call to continue reading — Claude will do this automatically across multiple `moodle_download_file` calls for long readings.
+
+Binary formats other than PDF/DOCX/PPTX/PPTM/XLSX/images (e.g. `.rtf`, `.doc`) aren't supported yet — `moodle_download_file` returns a clear error for those rather than corrupted output; open them directly on Moodle instead.
 
 **Limits:** 25 MB per file by default (override with `MOODLE_MCP_MAX_FILE_MB=<positive number>`). File IDs expire after 24 hours. Rotating your Moodle token invalidates all outstanding IDs.
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.2] — 2026-09-15
+
+### Added
+- `moodle_download_file` now takes an optional `offset` parameter and paginates text responses (~6000 chars per call) instead of hard-truncating: a response that hits the limit tells you how many characters remain and what `offset` to pass next, so long readings can be read across multiple calls.
+
+### Fixed
+- `offset` uses `z.coerce.number()` instead of a strict `z.number()`: some MCP clients send optional numeric arguments as JSON strings, which a strict number type rejected outright.
+- Extracted text is now sanitized to strip control characters (a raw NUL byte from a misdecoded PDF font glyph was reproducibly breaking JSON parsing partway through the response on the client side — not a size issue, a specific corrupt byte).
+
 ## [0.2.1] — 2026-09-15
 
 ### Fixed

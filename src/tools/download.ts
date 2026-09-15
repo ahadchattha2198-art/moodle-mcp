@@ -14,20 +14,57 @@ function isTextMime(mime: string): boolean {
   return mime.startsWith("text/") || TEXT_MIMES.has(mime);
 }
 
+/**
+ * Strip control characters (keeping \t \n \r) from extracted text. PDF text
+ * extraction decodes raw stream bytes as latin1, so a misread CID/Type0 font
+ * glyph (or genuinely corrupt data) can leave a raw NUL or other control
+ * byte in the output — harmless as "text" but observed to break something
+ * downstream in the connector transport (a JSON parse failure at a fixed,
+ * reproducible byte offset that went away once these were stripped).
+ */
+function sanitizeText(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const isControl =
+      (code <= 0x08) ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      (code >= 0x7f && code <= 0x9f);
+    if (!isControl) out += text[i];
+  }
+  return out;
+}
+
 // Claude's remote-connector relay appears to hard-cap individual SSE
 // messages at roughly 14KB of raw JSON — a response past that point gets
 // truncated mid-string and fails to parse entirely on the client side.
-// Cap extracted text well under that, accounting for JSON string-escaping
-// overhead (newlines etc. expand when escaped) and the surrounding
-// envelope (filename header, MCP protocol wrapper).
-const MAX_RETURNED_CHARS = 6000;
+// Cap each returned chunk well under that, accounting for JSON
+// string-escaping overhead (newlines etc. expand when escaped) and the
+// surrounding envelope (filename header, MCP protocol wrapper).
+const CHUNK_CHARS = 6000;
 
-function capText(text: string, filename: string): string {
-  if (text.length <= MAX_RETURNED_CHARS) return text;
+/**
+ * Slice extracted text into one CHUNK_CHARS-sized page starting at `offset`,
+ * with a footer telling the caller how to fetch the next page (or, on the
+ * first page, how much of the file this represents) when there's more.
+ */
+export function paginateText(rawText: string, filename: string, offset: number): string {
+  const text = sanitizeText(rawText);
+  const start = Math.min(Math.max(offset, 0), text.length);
+  const end = Math.min(start + CHUNK_CHARS, text.length);
+  const chunk = text.slice(start, end);
+  const remaining = text.length - end;
+
+  if (remaining <= 0) {
+    return start > 0 ? `${chunk}\n\n[end of file]` : chunk;
+  }
+
   return (
-    text.slice(0, MAX_RETURNED_CHARS) +
-    `\n\n[...truncated — "${filename}" has more content than fits in one response. ` +
-    `Re-run with a narrower request or open the file directly on Moodle for the rest.]`
+    chunk +
+    `\n\n[...${remaining} more characters in "${filename}". ` +
+    `Call moodle_download_file again with the same fileId and offset=${end} to keep reading.]`
   );
 }
 
@@ -437,11 +474,21 @@ async function reauthorize(client: MoodleClient, ref: { courseId: number; fileur
 export function registerDownloadTool(server: McpServer, client: MoodleClient): void {
   server.tool(
     "moodle_download_file",
-    "Download a Moodle course file by its opaque fileId (from moodle_list_resources). Returns extracted text for text/JSON/XML/DOCX/PPTX/PDF files; returns images as inline image content. Other binary formats aren't supported yet. The server fetches the file — you never need to fetch Moodle URLs directly.",
+    "Download a Moodle course file by its opaque fileId (from moodle_list_resources). Returns extracted text for text/JSON/XML/DOCX/PPTX/PDF files; returns images as inline image content. Other binary formats aren't supported yet. Text responses are paginated (~6000 chars per call) — when a response says more content remains, call this again with the same fileId and the given offset to keep reading. The server fetches the file — you never need to fetch Moodle URLs directly.",
     {
       fileId: z.string().describe("Opaque fileId returned by moodle_list_resources"),
+      // z.coerce (not plain z.number()) because some MCP clients send
+      // optional numeric arguments as JSON strings (e.g. "6000") rather
+      // than numbers, which a strict z.number() rejects outright.
+      offset: z.coerce
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .default(0)
+        .describe("Character offset to resume reading from, for files longer than one response. Use the offset a previous response told you to continue from."),
     },
-    async ({ fileId }) => {
+    async ({ fileId, offset }) => {
       const ref = await client.fileIdStore.open(fileId, client.userId);
       if (!ref) {
         return {
@@ -488,7 +535,7 @@ export function registerDownloadTool(server: McpServer, client: MoodleClient): v
           content: [
             {
               type: "text",
-              text: `**${ref.filename}** (${mime})\n\n${capText(text, ref.filename)}`,
+              text: `**${ref.filename}** (${mime})\n\n${paginateText(text, ref.filename, offset)}`,
             },
           ],
         };
@@ -510,7 +557,7 @@ export function registerDownloadTool(server: McpServer, client: MoodleClient): v
             content: [
               {
                 type: "text",
-                text: `**${ref.filename}** (extracted text)\n\n${capText(extracted, ref.filename)}`,
+                text: `**${ref.filename}** (extracted text)\n\n${paginateText(extracted, ref.filename, offset)}`,
               },
             ],
           };
@@ -535,7 +582,7 @@ export function registerDownloadTool(server: McpServer, client: MoodleClient): v
             content: [
               {
                 type: "text",
-                text: `**${ref.filename}** (extracted text)\n\n${capText(extracted, ref.filename)}`,
+                text: `**${ref.filename}** (extracted text)\n\n${paginateText(extracted, ref.filename, offset)}`,
               },
             ],
           };

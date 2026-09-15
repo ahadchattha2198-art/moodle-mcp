@@ -14,6 +14,23 @@ function isTextMime(mime: string): boolean {
   return mime.startsWith("text/") || TEXT_MIMES.has(mime);
 }
 
+// Claude's remote-connector relay appears to hard-cap individual SSE
+// messages at roughly 14KB of raw JSON — a response past that point gets
+// truncated mid-string and fails to parse entirely on the client side.
+// Cap extracted text well under that, accounting for JSON string-escaping
+// overhead (newlines etc. expand when escaped) and the surrounding
+// envelope (filename header, MCP protocol wrapper).
+const MAX_RETURNED_CHARS = 6000;
+
+function capText(text: string, filename: string): string {
+  if (text.length <= MAX_RETURNED_CHARS) return text;
+  return (
+    text.slice(0, MAX_RETURNED_CHARS) +
+    `\n\n[...truncated — "${filename}" has more content than fits in one response. ` +
+    `Re-run with a narrower request or open the file directly on Moodle for the rest.]`
+  );
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   let s = "";
   const chunk = 32768;
@@ -21,51 +38,6 @@ function bytesToBase64(bytes: Uint8Array): string {
     s += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk) as unknown as number[]);
   }
   return btoa(s);
-}
-
-/**
- * Extract readable text from a ZIP-based Office file (docx / pptx).
- * Both formats are ZIP archives containing XML files.
- * We parse the ZIP directory to find relevant XML entries, then
- * strip XML tags to get plain text.
- */
-function extractOfficeText(bytes: Uint8Array, mime: string): string | null {
-  try {
-    const isPptx = mime.includes("presentationml") || mime.includes("pptx");
-    const isDocx = mime.includes("wordprocessingml") || mime.includes("docx");
-
-    if (!isPptx && !isDocx) return null;
-
-    // Parse ZIP end-of-central-directory to find entries
-    const entries = parseZipEntries(bytes);
-    if (!entries) return null;
-
-    const texts: string[] = [];
-
-    for (const entry of entries) {
-      const name = entry.name.toLowerCase();
-
-      // docx: word/document.xml, word/header*.xml, word/footer*.xml
-      // pptx: ppt/slides/slide*.xml
-      const isRelevant = isDocx
-        ? name.startsWith("word/") && name.endsWith(".xml") && !name.includes("_rels") && !name.includes("[content")
-        : name.startsWith("ppt/slides/slide") && name.endsWith(".xml");
-
-      if (!isRelevant) continue;
-
-      const xmlBytes = extractZipEntry(bytes, entry);
-      if (!xmlBytes) continue;
-
-      const xml = new TextDecoder("utf-8", { fatal: false }).decode(xmlBytes);
-      const text = stripXmlTags(xml);
-      if (text.trim()) texts.push(text.trim());
-    }
-
-    if (texts.length === 0) return null;
-    return texts.join("\n\n");
-  } catch {
-    return null;
-  }
 }
 
 interface ZipEntry {
@@ -247,9 +219,208 @@ async function extractOfficeTextAsync(bytes: Uint8Array, mime: string): Promise<
   }
 }
 
+/**
+ * Inflate a zlib-wrapped (FlateDecode) stream. PDF's /FlateDecode is standard
+ * zlib format (2-byte header + deflate + adler32), matching the "deflate"
+ * DecompressionStream format (not "deflate-raw", which is headerless).
+ */
+async function inflateZlib(bytes: Uint8Array): Promise<Uint8Array | null> {
+  try {
+    const ds = new DecompressionStream("deflate");
+    const writer = ds.writable.getWriter();
+    const reader = ds.readable.getReader();
+    // .slice() (rather than writing `bytes` directly) narrows the typed
+    // array's buffer type from Uint8Array<ArrayBufferLike> to
+    // Uint8Array<ArrayBuffer>, which is what WritableStream<BufferSource>
+    // requires — same pattern the existing ZIP-inflate code above relies on.
+    writer.write(bytes.slice());
+    writer.close();
+    const chunks: Uint8Array[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+    const total = chunks.reduce((sum, c) => sum + c.length, 0);
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      result.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decode a PDF literal string's escape sequences: \n \r \t \b \f \( \) \\
+ * and octal \ddd. Unescaped balanced parens are handled by the caller's
+ * bracket matching, so this only needs to unescape backslash sequences.
+ */
+function decodePdfLiteralString(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== "\\") {
+      out += s[i];
+      continue;
+    }
+    const next = s[i + 1];
+    if (next === "n") { out += "\n"; i++; }
+    else if (next === "r") { out += "\r"; i++; }
+    else if (next === "t") { out += "\t"; i++; }
+    else if (next === "b") { out += "\b"; i++; }
+    else if (next === "f") { out += "\f"; i++; }
+    else if (next === "(" || next === ")" || next === "\\") { out += next; i++; }
+    else if (next >= "0" && next <= "7") {
+      const octal = s.substring(i + 1, i + 4).match(/^[0-7]{1,3}/)?.[0] ?? "";
+      out += String.fromCharCode(parseInt(octal, 8));
+      i += octal.length;
+    } else if (next === "\n" || next === "\r") {
+      i++; // line continuation, no output
+    } else {
+      out += next ?? "";
+      i++;
+    }
+  }
+  return out;
+}
+
+/**
+ * Read one balanced, escape-aware PDF literal string starting at content[start]
+ * (which must be "("). Returns the decoded text and the index just past the
+ * closing ")", or null if unterminated.
+ */
+function readParenString(content: string, start: number): { text: string; end: number } | null {
+  let depth = 1;
+  let j = start + 1;
+  let raw = "";
+  while (j < content.length && depth > 0) {
+    if (content[j] === "\\") {
+      raw += content[j] + (content[j + 1] ?? "");
+      j += 2;
+      continue;
+    }
+    if (content[j] === "(") depth++;
+    if (content[j] === ")") { depth--; if (depth === 0) break; }
+    raw += content[j];
+    j++;
+  }
+  if (depth !== 0) return null;
+  return { text: decodePdfLiteralString(raw), end: j + 1 };
+}
+
+/**
+ * Extract shown text from a decoded PDF content stream: standalone
+ * "(...) Tj" strings become their own word/line, while "[(...) num (...) ...] TJ"
+ * arrays have their string fragments concatenated directly (no inter-fragment
+ * space) since they're kerning-split pieces of the same run of text —
+ * joining them with spaces is what produces "W o r d"-style letter spacing.
+ */
+function extractShownText(content: string): string {
+  const pieces: string[] = [];
+  let i = 0;
+  while (i < content.length) {
+    if (content[i] === "[") {
+      let arrayText = "";
+      let j = i + 1;
+      while (j < content.length && content[j] !== "]") {
+        if (content[j] === "(") {
+          const result = readParenString(content, j);
+          if (!result) break;
+          arrayText += result.text;
+          j = result.end;
+        } else {
+          j++;
+        }
+      }
+      if (arrayText) pieces.push(arrayText);
+      i = j + 1;
+    } else if (content[i] === "(") {
+      const result = readParenString(content, i);
+      if (!result) break;
+      pieces.push(result.text);
+      i = result.end;
+    } else {
+      i++;
+    }
+  }
+  return pieces.join(" ");
+}
+
+/**
+ * Best-effort text extraction for text-based (non-scanned) PDFs: inflates
+ * FlateDecode content streams and scrapes Tj/TJ string operands. Won't work
+ * on scanned/image-only PDFs (no text operators to find) or PDFs using
+ * filters other than FlateDecode.
+ */
+export async function extractPdfText(bytes: Uint8Array): Promise<string | null> {
+  try {
+    const latin1 = new TextDecoder("latin1").decode(bytes);
+    const streamRe = /stream\r?\n/g;
+    const texts: string[] = [];
+    let match: RegExpExecArray | null;
+
+    while ((match = streamRe.exec(latin1)) !== null) {
+      const dataStart = match.index + match[0].length;
+      const endIdx = latin1.indexOf("endstream", dataStart);
+      if (endIdx === -1) continue;
+
+      let dataEnd = endIdx;
+      if (latin1[dataEnd - 1] === "\n") dataEnd--;
+      if (latin1[dataEnd - 1] === "\r") dataEnd--;
+
+      // Fixed-size lookback rather than finding the nearest "<<": a stream
+      // dict can contain a nested sub-dict (e.g. /DecodeParms << ... >>)
+      // immediately before "stream", which would make lastIndexOf("<<")
+      // land inside it and miss /FlateDecode declared earlier in the dict.
+      const dict = latin1.slice(Math.max(0, match.index - 500), match.index);
+      const isFlate = dict.includes("/FlateDecode");
+      if (!isFlate) {
+        streamRe.lastIndex = endIdx + "endstream".length;
+        continue;
+      }
+
+      const compressed = bytes.slice(dataStart, dataEnd);
+      const inflated = await inflateZlib(compressed);
+      streamRe.lastIndex = endIdx + "endstream".length;
+      if (!inflated) continue;
+
+      const decoded = new TextDecoder("latin1").decode(inflated);
+      // Require an actual text object (BT...ET), not just a bare "Tj"/"TJ"
+      // substring: non-content streams (embedded font programs, ToUnicode
+      // CMaps, images) are arbitrary binary and can easily contain those two
+      // characters by chance, producing pages of garbage "extracted text".
+      if (!/\bBT\b[\s\S]*?\bET\b/.test(decoded)) continue;
+
+      const shown = extractShownText(decoded);
+      if (shown.trim()) texts.push(shown.trim());
+    }
+
+    if (texts.length === 0) return null;
+    return texts.join("\n\n");
+  } catch {
+    return null;
+  }
+}
+
+interface ModuleContent {
+  type: string;
+  fileurl: string;
+}
+
+interface CourseModule {
+  contents?: ModuleContent[];
+}
+
+interface CourseSection {
+  modules: CourseModule[];
+}
+
 async function reauthorize(client: MoodleClient, ref: { courseId: number; fileurl: string }): Promise<boolean> {
   try {
-    const sections = await client.call("core_course_get_contents", { courseid: ref.courseId });
+    const sections = await client.call<CourseSection[]>("core_course_get_contents", { courseid: ref.courseId });
     for (const section of sections) {
       for (const mod of section.modules) {
         for (const file of mod.contents ?? []) {
@@ -266,7 +437,7 @@ async function reauthorize(client: MoodleClient, ref: { courseId: number; fileur
 export function registerDownloadTool(server: McpServer, client: MoodleClient): void {
   server.tool(
     "moodle_download_file",
-    "Download a Moodle course file by its opaque fileId (from moodle_list_resources). Returns text for text/JSON/XML/DOCX/PPTX files; returns the raw bytes as an embedded resource for other binary formats like images. The server fetches the file — you never need to fetch Moodle URLs directly.",
+    "Download a Moodle course file by its opaque fileId (from moodle_list_resources). Returns extracted text for text/JSON/XML/DOCX/PPTX/PDF files; returns images as inline image content. Other binary formats aren't supported yet. The server fetches the file — you never need to fetch Moodle URLs directly.",
     {
       fileId: z.string().describe("Opaque fileId returned by moodle_list_resources"),
     },
@@ -317,7 +488,7 @@ export function registerDownloadTool(server: McpServer, client: MoodleClient): v
           content: [
             {
               type: "text",
-              text: `**${ref.filename}** (${mime})\n\n${text}`,
+              text: `**${ref.filename}** (${mime})\n\n${capText(text, ref.filename)}`,
             },
           ],
         };
@@ -339,7 +510,7 @@ export function registerDownloadTool(server: McpServer, client: MoodleClient): v
             content: [
               {
                 type: "text",
-                text: `**${ref.filename}** (extracted text)\n\n${extracted}`,
+                text: `**${ref.filename}** (extracted text)\n\n${capText(extracted, ref.filename)}`,
               },
             ],
           };
@@ -356,42 +527,51 @@ export function registerDownloadTool(server: McpServer, client: MoodleClient): v
         }
       }
 
-      // --- PDF: return as embedded resource for Claude to read ---
+      // --- PDF: extract text from content streams (works for text-based PDFs) ---
       if (mime === "application/pdf") {
-        const resourceUri = `moodle://files/${encodeURIComponent(ref.filename)}`;
+        const extracted = await extractPdfText(downloaded.bytes);
+        if (extracted) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `**${ref.filename}** (extracted text)\n\n${capText(extracted, ref.filename)}`,
+              },
+            ],
+          };
+        }
         return {
+          isError: true,
           content: [
             {
               type: "text",
-              text: `**${ref.filename}** (PDF, ${downloaded.bytes.length} bytes) — embedded below.`,
-            },
-            {
-              type: "resource",
-              resource: {
-                uri: resourceUri,
-                mimeType: mime,
-                blob: bytesToBase64(downloaded.bytes),
-              },
+              text: `**${ref.filename}**: Could not extract text from this PDF. It may be a scanned/image-only PDF, encrypted, or use an unsupported compression filter.`,
             },
           ],
         };
       }
 
-      // --- Everything else (images, etc.) ---
-      const resourceUri = `moodle://files/${encodeURIComponent(ref.filename)}`;
+      // --- Images: send as an image content block (well-supported by clients) ---
+      if (mime.startsWith("image/")) {
+        return {
+          content: [
+            {
+              type: "image",
+              data: bytesToBase64(downloaded.bytes),
+              mimeType: mime,
+            },
+          ],
+        };
+      }
+
+      // --- Everything else: no reliable way to hand back raw bytes over this
+      // connector today, so fail clearly instead of returning malformed content ---
       return {
+        isError: true,
         content: [
           {
             type: "text",
-            text: `**${ref.filename}** (${mime}, ${downloaded.bytes.length} bytes) — embedded below.`,
-          },
-          {
-            type: "resource",
-            resource: {
-              uri: resourceUri,
-              mimeType: mime,
-              blob: bytesToBase64(downloaded.bytes),
-            },
+            text: `**${ref.filename}** (${mime}, ${downloaded.bytes.length} bytes): this file type can't be read through moodle_download_file yet. Open it directly on Moodle instead.`,
           },
         ],
       };

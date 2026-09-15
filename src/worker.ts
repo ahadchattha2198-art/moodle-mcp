@@ -32,7 +32,7 @@ export default {
       };
       const client = await MoodleClient.create(config);
 
-      const server = new McpServer({ name: "moodle-mcp", version: "0.2.0" });
+      const server = new McpServer({ name: "moodle-mcp", version: "0.2.1" });
 
       registerAllTools(server, client);
       registerResources(server, client);

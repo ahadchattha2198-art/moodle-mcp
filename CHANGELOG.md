@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1] — 2026-09-15
+
+### Fixed
+- `moodle_download_file` was returning malformed content for every non-plain-text file (PDF, DOCX, PPTX, images): the `type: "resource"` embedded-blob content block was being corrupted somewhere between the Worker and the MCP client (blob silently dropped, `_meta` nulled), regardless of file size. Replaced binary blob embedding with:
+  - Real text extraction for PDFs (inflates FlateDecode content streams and scrapes `Tj`/`TJ` text operators) — works for ordinary text-based PDFs, not scanned/image-only ones.
+  - `type: "image"` content blocks for images instead of generic `resource` blobs.
+  - A clear error (instead of a broken response) for any other binary type, since there's currently no reliable way to hand back raw bytes through this connector.
+- Removed a dead, unused synchronous `extractOfficeText` helper left over from the DOCX/PPTX extraction work (only the async version was ever called).
+
 ## [0.1.0] — 2026-04-15
 
 ### Added
